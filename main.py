@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Telegram News Digest Bot
-Автоматически собирает новости из каналов, кластеризует их и создает аудио-дайджест
+Простой бот для создания дайджестов новостей из Telegram каналов
 """
 
 import asyncio
@@ -9,14 +9,15 @@ import logging
 import os
 from datetime import datetime
 
-from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
 from config import Config
 from message_collector import MessageCollector
 from news_clusterer import NewsClusterer
 from digest_generator import DigestGenerator
 from tts_generator import TTSGenerator
+from database import Database
 
 # Настройка логирования
 logging.basicConfig(
@@ -31,6 +32,7 @@ class NewsDigestBot:
         self.clusterer = NewsClusterer()
         self.digest_generator = DigestGenerator()
         self.tts_generator = TTSGenerator()
+        self.database = Database()
         
         # Создаем необходимые директории
         os.makedirs(Config.AUDIO_DIR, exist_ok=True)
@@ -46,105 +48,262 @@ class NewsDigestBot:
     
     async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Обработчик команды /start"""
-        welcome_text = """
-🤖 Добро пожаловать в News Digest Bot!
+        user = update.effective_user
+        
+        # Добавляем пользователя в базу данных
+        self.database.add_user(
+            user_id=user.id,
+            username=user.username,
+            first_name=user.first_name,
+            last_name=user.last_name
+        )
+        
+        # Проверяем, есть ли у пользователя уже каналы
+        user_channels = self.database.get_user_channels(user.id)
+        
+        if not user_channels:
+            welcome_text = f"""
+👋 Привет, {user.first_name or 'друг'}!
 
-Этот бот поможет вам создать аудио-дайджест новостей из Telegram каналов.
+🤖 Я создаю дайджесты новостей из Telegram каналов.
 
-📋 Как использовать:
-1. Отправьте список каналов (по одному на строку)
-2. Укажите дату для сбора новостей в формате ДД.ММ.ГГГГ
-3. Бот соберет новости, сгруппирует их по темам и создаст аудио-дайджест
+📱 Как пользоваться:
 
-Команды:
-/start - показать это сообщение
-/help - справка
-/status - статус обработки
-
-Пример использования:
-```
-@channel1
-@channel2
-@channel3
-
-15.12.2024
-```
-        """
-        await update.message.reply_text(welcome_text)
-    
-    async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Обработчик команды /help"""
-        help_text = """
-📖 Справка по использованию бота
-
-🔹 Формат ввода:
-1. Список каналов (по одному на строку, начинающиеся с @)
-2. Пустая строка
-3. Дата в формате ДД.ММ.ГГГГ
-
-🔹 Пример:
+1️⃣ **Добавь каналы**
+Просто отправь мне названия каналов:
 ```
 @meduzaproject
 @rbc_news
 @tass_agency
+```
 
+2️⃣ **Создай дайджест**
+Отправь дату в формате ДД.ММ.ГГГГ:
+```
 15.12.2024
 ```
 
-🔹 Что делает бот:
-1. Собирает все сообщения из указанных каналов за указанную дату
-2. Группирует похожие новости по темам
-3. Создает краткий дайджест с помощью ИИ
-4. Генерирует аудио-файл с зачитыванием новостей
+💡 Команды:
+/channels - посмотреть свои каналы
+/digest - создать дайджест
+            """
+        else:
+            channels_list = "\n".join([f"• {channel}" for channel in user_channels])
+            welcome_text = f"""
+👋 С возвращением, {user.first_name or 'друг'}!
 
-⏱️ Время обработки: 2-5 минут в зависимости от количества новостей
-        """
-        await update.message.reply_text(help_text)
+📺 Твои каналы ({len(user_channels)}):
+{channels_list}
+
+🚀 Создай дайджест - просто отправь дату!
+Например: 15.12.2024
+
+💡 Команды:
+/channels - управление каналами
+/digest - создать дайджест
+            """
+        
+        await update.message.reply_text(welcome_text)
     
-    async def status_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Обработчик команды /status"""
-        await update.message.reply_text("🔄 Проверяю статус...")
-        # Здесь можно добавить логику проверки статуса обработки
+    async def channels_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Обработчик команды /channels - показать каналы"""
+        user_id = update.effective_user.id
+        channels = self.database.get_user_channels(user_id)
+        
+        if not channels:
+            text = """
+📺 У тебя пока нет каналов
+
+🎯 Как добавить:
+Просто отправь названия каналов:
+```
+@meduzaproject
+@rbc_news
+```
+
+💡 Чтобы удалить канал, отправь:
+```
+-@название_канала
+```
+            """
+        else:
+            channels_list = "\n".join([f"• {channel}" for channel in channels])
+            text = f"""
+📺 Твои каналы ({len(channels)}):
+
+{channels_list}
+
+🎯 Что можно сделать:
+• Отправь @новый_канал - добавить
+• Отправь -@канал - удалить
+• Отправь дату (15.12.2024) - создать дайджест
+            """
+        
+        await update.message.reply_text(text)
+    
+    async def digest_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Обработчик команды /digest - создать дайджест"""
+        user_id = update.effective_user.id
+        channels = self.database.get_user_channels(user_id)
+        
+        if not channels:
+            await update.message.reply_text(
+                "❌ У тебя нет каналов.\n\n"
+                "🎯 Сначала добавь каналы, просто отправь:\n"
+                "@название_канала"
+            )
+            return
+        
+        channels_list = "\n".join([f"• {channel}" for channel in channels])
+        text = f"""
+📅 Создание дайджеста
+
+📺 Твои каналы ({len(channels)}):
+{channels_list}
+
+📅 Отправь дату в формате ДД.ММ.ГГГГ
+
+**Примеры:**
+• 15.12.2024
+• 01.01.2025
+
+⏱️ Обработка займет 2-5 минут
+        """
+        await update.message.reply_text(text)
     
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Обработчик текстовых сообщений"""
-        user_message = update.message.text
+        user_message = update.message.text.strip()
+        user_id = update.effective_user.id
         
         try:
-            # Парсим ввод пользователя
-            channels, date = self._parse_user_input(user_message)
+            # Добавление канала
+            if user_message.startswith('@'):
+                channel_name = user_message
+                if self.database.add_channel(user_id, channel_name):
+                    channels = self.database.get_user_channels(user_id)
+                    channels_list = "\n".join([f"• {ch}" for ch in channels])
+                    await update.message.reply_text(
+                        f"✅ Канал {channel_name} добавлен!\n\n"
+                        f"📺 Твои каналы ({len(channels)}):\n"
+                        f"{channels_list}\n\n"
+                        f"💡 Теперь можешь создать дайджест - отправь дату!"
+                    )
+                else:
+                    await update.message.reply_text(
+                        f"⚠️ Канал {channel_name} уже есть в списке\n\n"
+                        f"💡 Отправь дату для создания дайджеста!"
+                    )
+                return
             
-            if not channels or not date:
+            # Удаление канала
+            elif user_message.startswith('-@'):
+                channel_name = user_message[1:]  # Убираем минус
+                if self.database.remove_channel(user_id, channel_name):
+                    channels = self.database.get_user_channels(user_id)
+                    if channels:
+                        channels_list = "\n".join([f"• {ch}" for ch in channels])
+                        await update.message.reply_text(
+                            f"✅ Канал {channel_name} удален!\n\n"
+                            f"📺 Твои каналы ({len(channels)}):\n"
+                            f"{channels_list}"
+                        )
+                    else:
+                        await update.message.reply_text(
+                            f"✅ Канал {channel_name} удален!\n\n"
+                            f"📺 У тебя больше нет каналов.\n"
+                            f"💡 Добавь новые каналы для создания дайджестов!"
+                        )
+                else:
+                    await update.message.reply_text(
+                        f"❌ Канал {channel_name} не найден\n\n"
+                        f"💡 Используй /channels чтобы посмотреть свои каналы"
+                    )
+                return
+            
+            # Создание дайджеста по дате
+            elif self._is_date_format(user_message):
+                await self._create_digest_by_date(update, user_message)
+                return
+            
+            # Непонятное сообщение
+            else:
+                user_channels = self.database.get_user_channels(user_id)
+                
+                if not user_channels:
+                    await update.message.reply_text(
+                        "🤔 Я не понял, что ты хочешь сделать.\n\n"
+                        "🎯 Добавь каналы:\n"
+                        "• @meduzaproject\n"
+                        "• @rbc_news\n\n"
+                        "💡 Или используй /channels"
+                    )
+                else:
+                    channels_list = "\n".join([f"• {ch}" for ch in user_channels])
+                    await update.message.reply_text(
+                        f"🤔 Я не понял, что ты хочешь сделать.\n\n"
+                        f"📺 Твои каналы:\n{channels_list}\n\n"
+                        f"💡 Попробуй:\n"
+                        f"• Отправить дату: 15.12.2024\n"
+                        f"• Добавить канал: @новый_канал\n"
+                        f"• /digest - создать дайджест"
+                    )
+            
+        except Exception as e:
+            logger.error(f"Error processing message: {e}")
+            await update.message.reply_text(f"❌ Произошла ошибка: {str(e)}")
+    
+    async def _create_digest_by_date(self, update: Update, date_str: str):
+        """Создает дайджест по дате для сохраненных каналов пользователя"""
+        user_id = update.effective_user.id
+        
+        try:
+            # Парсим дату
+            date = datetime.strptime(date_str, '%d.%m.%Y').date()
+            
+            # Получаем каналы пользователя
+            channels = self.database.get_user_channels(user_id)
+            
+            if not channels:
                 await update.message.reply_text(
-                    "❌ Неверный формат ввода. Используйте /help для справки."
+                    "❌ У тебя нет каналов.\n\n"
+                    "🎯 Сначала добавь каналы, просто отправь:\n"
+                    "@название_канала"
                 )
                 return
             
             await update.message.reply_text(
-                f"🔄 Начинаю обработку...\n"
+                f"🚀 Начинаю создание дайджеста...\n\n"
                 f"📺 Каналов: {len(channels)}\n"
                 f"📅 Дата: {date.strftime('%d.%m.%Y')}\n"
-                f"⏱️ Это займет несколько минут..."
+                f"⏱️ Это займет 2-5 минут..."
             )
             
             # Собираем сообщения
-            await update.message.reply_text("📥 Собираю сообщения из каналов...")
+            await update.message.reply_text("📥 Собираю новости из каналов...")
             messages = await self.message_collector.collect_messages(channels, date)
             
             if not messages:
-                await update.message.reply_text("❌ Не удалось собрать сообщения. Проверьте правильность названий каналов.")
+                await update.message.reply_text(
+                    "😔 Не удалось собрать новости за эту дату.\n\n"
+                    "💡 Возможные причины:\n"
+                    "• В каналах не было новостей в этот день\n"
+                    "• Каналы недоступны или приватные\n"
+                    "• Проблемы с подключением\n\n"
+                    "🔄 Попробуй другую дату или проверь каналы командой /channels"
+                )
                 return
             
-            await update.message.reply_text(f"✅ Собрано {len(messages)} сообщений")
+            await update.message.reply_text(f"✅ Собрал {len(messages)} новостей")
             
             # Кластеризуем новости
-            await update.message.reply_text("🧠 Группирую новости по темам...")
+            await update.message.reply_text("🧠 Анализирую новости и группирую по темам...")
             clusters = await self.clusterer.cluster_messages(messages)
             
-            await update.message.reply_text(f"✅ Создано {len(clusters)} тематических групп")
+            await update.message.reply_text(f"✅ Создал {len(clusters)} тематических групп")
             
             # Генерируем дайджест
-            await update.message.reply_text("✍️ Создаю дайджест с помощью ИИ...")
+            await update.message.reply_text("✍️ Пишу краткий дайджест с помощью ИИ...")
             digest_text = await self.digest_generator.generate_digest(clusters)
             
             # Генерируем аудио
@@ -152,7 +311,7 @@ class NewsDigestBot:
             audio_path = await self.tts_generator.generate_audio(digest_text)
             
             # Отправляем результат
-            await update.message.reply_text("✅ Дайджест готов!")
+            await update.message.reply_text("🎉 Готово! Твой дайджест готов!")
             await update.message.reply_text(digest_text)
             
             # Отправляем аудио файл
@@ -166,29 +325,29 @@ class NewsDigestBot:
             # Удаляем временный файл
             os.remove(audio_path)
             
+        except ValueError:
+            await update.message.reply_text("❌ Неверный формат даты. Используй ДД.ММ.ГГГГ (например: 15.12.2024)")
         except Exception as e:
-            logger.error(f"Error processing message: {e}")
-            await update.message.reply_text(f"❌ Произошла ошибка: {str(e)}")
+            import traceback
+            logger.error(f"Error creating digest by date: {e}")
+            logger.error(f"Traceback: {traceback.format_exc()}")
+            # Показываем пользователю понятное сообщение
+            error_message = str(e)
+            if len(error_message) > 1000:
+                error_message = error_message[:1000] + "..."
+            await update.message.reply_text(f"❌ Ошибка при создании дайджеста:\n\n{error_message}")
     
-    def _parse_user_input(self, text: str):
-        """Парсит ввод пользователя для извлечения каналов и даты"""
-        lines = [line.strip() for line in text.split('\n') if line.strip()]
-        
-        channels = []
-        date = None
-        
-        for line in lines:
-            if line.startswith('@'):
-                channels.append(line)
-            elif '.' in line and len(line.split('.')) == 3:
-                try:
-                    date = datetime.strptime(line, '%d.%m.%Y').date()
-                except ValueError:
-                    pass
-        
-        return channels, date
+    def _is_date_format(self, text: str) -> bool:
+        """Проверяет, является ли текст датой в формате ДД.ММ.ГГГГ"""
+        try:
+            if '.' in text and len(text.split('.')) == 3:
+                datetime.strptime(text, '%d.%m.%Y')
+                return True
+        except ValueError:
+            pass
+        return False
 
-async def main():
+def main():
     """Основная функция"""
     # Проверяем конфигурацию
     try:
@@ -205,13 +364,13 @@ async def main():
     
     # Добавляем обработчики
     application.add_handler(CommandHandler("start", bot.start_command))
-    application.add_handler(CommandHandler("help", bot.help_command))
-    application.add_handler(CommandHandler("status", bot.status_command))
+    application.add_handler(CommandHandler("channels", bot.channels_command))
+    application.add_handler(CommandHandler("digest", bot.digest_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bot.handle_message))
     
     # Запускаем бота
     logger.info("Starting News Digest Bot...")
-    await application.run_polling()
+    application.run_polling()
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    main()

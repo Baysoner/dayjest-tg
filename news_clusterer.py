@@ -247,8 +247,8 @@ class NewsClusterer:
     
     def _determine_cluster_theme(self, cluster_messages: List[Dict[str, Any]]) -> str:
         """Определяет тему кластера на основе ключевых слов"""
-        # Собираем все тексты кластера
-        all_texts = ' '.join([msg['processed_text'] for msg in cluster_messages])
+        # Собираем все тексты кластера (используем оригинальные тексты, не обработанные)
+        all_texts = ' '.join([msg['message']['text'] for msg in cluster_messages])
         
         # Создаем TF-IDF векторы для кластера
         try:
@@ -257,18 +257,40 @@ class NewsClusterer:
             
             # Получаем топ ключевых слов
             scores = tfidf_matrix.toarray()[0]
-            top_indices = np.argsort(scores)[-5:][::-1]
+            top_indices = np.argsort(scores)[-10:][::-1]  # Берем больше слов
             top_words = [feature_names[i] for i in top_indices if scores[i] > 0]
             
             if top_words:
-                # Формируем тему из ключевых слов
-                theme = ', '.join(top_words[:3])
-                return theme.title()
+                # Формируем тему из ключевых слов (берем 3-5 самых важных)
+                # Фильтруем слишком короткие слова
+                meaningful_words = [w for w in top_words[:5] if len(w) > 3]
+                if meaningful_words:
+                    # Создаем более читаемое название темы
+                    if len(meaningful_words) >= 3:
+                        theme = f"{meaningful_words[0].title()}, {meaningful_words[1].title()}, {meaningful_words[2].title()}"
+                    elif len(meaningful_words) == 2:
+                        theme = f"{meaningful_words[0].title()} и {meaningful_words[1].title()}"
+                    else:
+                        theme = meaningful_words[0].title()
+                    return theme
             
         except Exception as e:
             logger.warning(f"Error determining cluster theme: {e}")
         
-        return f"Тема {len(cluster_messages)}"
+        # Fallback: пытаемся извлечь тему из первого предложения первого сообщения
+        try:
+            first_message = cluster_messages[0]['message']['text']
+            # Берем первые 50 слов и пытаемся найти ключевые слова
+            words = first_message.split()[:50]
+            # Ищем существительные (слова с большой буквы или длинные слова)
+            important_words = [w.strip('.,!?;:') for w in words if len(w) > 4 and w[0].isupper()]
+            if important_words:
+                return f"{important_words[0]} и связанные события"
+        except:
+            pass
+        
+        # Последний fallback: используем количество сообщений как часть темы
+        return f"Разные новости ({len(cluster_messages)} сообщений)"
     
     def _select_representative_message(self, cluster_messages: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Выбирает репрезентативное сообщение для кластера"""
